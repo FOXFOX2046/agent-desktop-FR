@@ -6,7 +6,8 @@ use std::os::unix::net::UnixListener;
 
 #[test]
 fn socket_ownership_belongs_to_the_listener_process_not_its_name() {
-    let path = std::env::temp_dir().join(format!("ad-owner-{}.sock", std::process::id()));
+    let workspace = crate::system::test_support::scratch_dir::ScratchDir::new("ad-owner");
+    let path = workspace.join("owner.sock");
     let listener = UnixListener::bind(&path).unwrap();
     let mut child = std::process::Command::new("/bin/sleep")
         .arg("30")
@@ -167,7 +168,14 @@ fn a_non_utf8_socket_name_does_not_hide_the_listener_that_owns_a_socket() {
     name.extend_from_slice(std::process::id().to_string().as_bytes());
     let unrelated =
         UnixListener::bind_addr(&SocketAddr::from_abstract_name(&name).unwrap()).unwrap();
-    let path = std::env::temp_dir().join(format!("ad-owner-utf8-{}.sock", std::process::id()));
+    let temp = std::env::temp_dir();
+    let base = if temp.as_os_str().len() > 40 {
+        std::path::Path::new("/tmp")
+    } else {
+        temp.as_path()
+    };
+    let workspace = crate::system::test_support::scratch_dir::ScratchDir::new_under(base, "u8");
+    let path = workspace.join("s");
     let listener = UnixListener::bind(&path).unwrap();
     let own = owns_socket(std::process::id(), &path);
     drop(listener);
