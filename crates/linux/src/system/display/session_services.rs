@@ -25,13 +25,17 @@ pub(crate) enum Service {
     RemoteDesktop,
     PortalScreenshot,
     WlClipboardTools,
+    VirtualKeyboard,
+    VirtualPointer,
 }
 
 impl Service {
-    pub(crate) const ALL: [Self; 3] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::RemoteDesktop,
         Self::PortalScreenshot,
         Self::WlClipboardTools,
+        Self::VirtualKeyboard,
+        Self::VirtualPointer,
     ];
 }
 
@@ -40,6 +44,8 @@ pub(crate) struct Facts {
     pub(crate) remote_desktop: ServiceFact,
     pub(crate) portal_screenshot: ServiceFact,
     pub(crate) wl_clipboard_tools: ServiceFact,
+    pub(crate) virtual_keyboard: ServiceFact,
+    pub(crate) virtual_pointer: ServiceFact,
 }
 
 impl Facts {
@@ -50,6 +56,8 @@ impl Facts {
             remote_desktop: fact,
             portal_screenshot: fact,
             wl_clipboard_tools: fact,
+            virtual_keyboard: fact,
+            virtual_pointer: fact,
         }
     }
 
@@ -58,6 +66,8 @@ impl Facts {
             Service::RemoteDesktop => &mut self.remote_desktop,
             Service::PortalScreenshot => &mut self.portal_screenshot,
             Service::WlClipboardTools => &mut self.wl_clipboard_tools,
+            Service::VirtualKeyboard => &mut self.virtual_keyboard,
+            Service::VirtualPointer => &mut self.virtual_pointer,
         }
     }
 }
@@ -96,7 +106,11 @@ impl ServiceMemo {
     }
 }
 
-pub(crate) fn read_live(service: Service, deadline: Deadline) -> ServiceFact {
+pub(crate) fn read_live(
+    service: Service,
+    desktop: &super::session_capabilities::DesktopTransport,
+    deadline: Deadline,
+) -> ServiceFact {
     match service {
         Service::RemoteDesktop => name_fact(MUTTER_REMOTE_DESKTOP, deadline),
         Service::PortalScreenshot => name_fact(
@@ -104,6 +118,21 @@ pub(crate) fn read_live(service: Service, deadline: Deadline) -> ServiceFact {
             deadline,
         ),
         Service::WlClipboardTools => tools_fact(std::env::var_os("PATH").as_deref()),
+        Service::VirtualKeyboard => match desktop {
+            super::session_capabilities::DesktopTransport::Wayland(path) => {
+                global_fact(path, VIRTUAL_KEYBOARD_MANAGER, 1, deadline)
+            }
+            _ => ServiceFact::Absent,
+        },
+        Service::VirtualPointer => match desktop {
+            super::session_capabilities::DesktopTransport::Wayland(path) => global_fact(
+                path,
+                VIRTUAL_POINTER_MANAGER,
+                VIRTUAL_POINTER_MIN_VERSION,
+                deadline,
+            ),
+            _ => ServiceFact::Absent,
+        },
     }
 }
 
@@ -123,6 +152,34 @@ pub(crate) fn tools_fact(search_path: Option<&std::ffi::OsStr>) -> ServiceFact {
         ServiceFact::Present
     } else {
         ServiceFact::Absent
+    }
+}
+
+const VIRTUAL_KEYBOARD_MANAGER: &str = "zwp_virtual_keyboard_manager_v1";
+const VIRTUAL_POINTER_MANAGER: &str = "zwlr_virtual_pointer_manager_v1";
+const VIRTUAL_POINTER_MIN_VERSION: u32 = 2;
+
+/// Whether the compositor on `path` advertises `interface` at or above
+/// `min_version`, read from the registry of the session. A compositor that
+/// answers nothing usable is unread.
+fn global_fact(
+    path: &std::path::Path,
+    interface: &str,
+    min_version: u32,
+    deadline: Deadline,
+) -> ServiceFact {
+    match super::wayland_registry::SessionGlobals::new(path.to_path_buf()).read(deadline) {
+        Ok(Some(record)) if record.is_valid() => {
+            if record
+                .version_of(interface)
+                .is_some_and(|version| version >= min_version)
+            {
+                ServiceFact::Present
+            } else {
+                ServiceFact::Absent
+            }
+        }
+        _ => ServiceFact::Unread,
     }
 }
 
