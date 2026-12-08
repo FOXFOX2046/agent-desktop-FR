@@ -1,9 +1,10 @@
-#[allow(dead_code)]
-pub(super) mod bounded_command;
+pub(super) mod bounded_capture;
+pub(crate) mod bounded_command;
+pub(crate) mod consent_surface;
 pub(super) mod executable_identity;
+pub(super) mod group_members;
 pub(crate) mod identity;
-#[allow(dead_code)]
-pub(super) mod interrupt_forwarding;
+pub(crate) mod interrupt_forwarding;
 pub(crate) mod liveness;
 pub(crate) mod ownership;
 pub(super) mod proc_scan;
@@ -13,6 +14,6 @@ pub(crate) mod process_facts;
 pub(crate) mod process_instance;
 pub(crate) mod process_lookup;
 pub(super) mod process_state;
-pub(super) mod protected;
+pub(crate) mod protected;
 pub(crate) mod running_app;
 pub(super) mod session_origin;

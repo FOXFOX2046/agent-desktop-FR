@@ -8,7 +8,6 @@ use crate::system::display::session_capabilities::SessionCapabilities;
 use crate::system::focus::focus_frame_view::FrameView;
 use crate::system::focus::restore_minimized::{self, Lifted};
 use crate::system::menu::menu_wait;
-use crate::system::menu::overview::overview_open;
 use crate::system::window::native_correlation::NativeCorrelation;
 use crate::system::window::surface_read::read_surface;
 use crate::system::window::surface_share::{forget_shared, remember_surface};
@@ -188,8 +187,21 @@ impl FocusTxn<'_> {
     }
 
     pub(super) fn send(&self, client: u32) -> Result<(), ControlError> {
-        forget_shared();
         activate_window(&self.caps, client, &self.owner, self.deadline, true)
+    }
+
+    /// Whether the display server answers a round trip now: a read that came
+    /// back short from a server that answers is the manager's evidence, not
+    /// the server, missing.
+    pub(super) fn display_answers(&self) -> bool {
+        let Some(display) = self.caps.x11_control().map(str::to_owned) else {
+            return false;
+        };
+        let pending = crate::system::x11::start(move || DisplayReader::reachable(&display));
+        matches!(
+            pending.finish(self.deadline.capped(ACTIVE_READ)),
+            Some(Ok(()))
+        )
     }
 
     pub(super) fn active(&self) -> Option<u32> {
@@ -197,7 +209,6 @@ impl FocusTxn<'_> {
     }
 
     pub(super) fn send_untimed(&self, client: u32) -> Result<(), ControlError> {
-        forget_shared();
         activate_window(&self.caps, client, &self.owner, self.deadline, false)
     }
 
@@ -218,14 +229,13 @@ impl FocusTxn<'_> {
         self.any_app_frame(|_, states| StateBits::new(states).has(ACTIVE))
     }
 
-    pub(super) fn overview_open(&self) -> Option<bool> {
-        overview_open()
-    }
-
     pub(super) fn modal_over(&self, client: u32) -> Option<String> {
         focus_send::dialog_over(&self.caps, client, self.deadline)
     }
 
+    /// The title of a modal dialog over `client`: a showing modal frame of
+    /// the application whose own window, the one client only it claims, is a
+    /// mapped transient of `client`.
     pub(super) fn modal_blocker(&self, client: u32) -> Option<String> {
         let dialogs = focus_send::transient_dialogs(&self.caps, client, self.deadline);
         if dialogs.is_empty() {
@@ -255,7 +265,6 @@ impl FocusTxn<'_> {
     }
 
     pub(super) fn lift(&self, client: u32) -> Result<Lifted, AdapterError> {
-        forget_shared();
         restore_minimized::lift(&self.caps, client, &self.owner, self.deadline)
     }
 }

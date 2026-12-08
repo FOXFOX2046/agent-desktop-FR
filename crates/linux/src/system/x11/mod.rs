@@ -6,7 +6,7 @@ mod monitor;
 pub(crate) mod popup_owner;
 pub(crate) mod popups;
 pub(crate) mod protocol;
-mod reader;
+pub(in crate::system) mod reader;
 mod reader_pool;
 pub(crate) mod stacking;
 

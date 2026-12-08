@@ -313,7 +313,6 @@ fn a_reset_handshake_is_retried_until_the_display_answers() {
             attempts += 1;
             if attempts < 3 { Err(reset()) } else { Ok(7) }
         },
-        4,
         Duration::ZERO,
     );
     assert_eq!(answer.expect("the third handshake answers"), 7);
@@ -328,7 +327,6 @@ fn a_handshake_that_keeps_resetting_stops_after_the_attempt_budget() {
             attempts += 1;
             Err(reset())
         },
-        4,
         Duration::ZERO,
     );
     assert!(answer.is_err(), "a display that never answers is a failure");
@@ -345,7 +343,6 @@ fn a_handshake_that_is_not_a_reset_is_never_retried() {
                 std::io::ErrorKind::ConnectionRefused,
             )))
         },
-        4,
         Duration::ZERO,
     );
     assert!(answer.is_err());
@@ -362,7 +359,6 @@ fn a_cancelled_reader_does_not_retry_a_reset_handshake() {
             attempts += 1;
             Err(reset())
         },
-        4,
         Duration::ZERO,
     );
     super::CURRENT.with_borrow_mut(|current| *current = None);

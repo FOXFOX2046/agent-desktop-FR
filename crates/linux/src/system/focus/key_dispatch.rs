@@ -5,11 +5,15 @@ use agent_desktop_core::{
 };
 use serde_json::json;
 
-use crate::input::physical::target_keyboard::press_for_process;
-use crate::input::physical::target_world::{LiveWorld, PhysicalWorld};
+use crate::input::deliver::{Decision, Gesture, Request, Scope, decide_route, window_not_active};
+use crate::input::physical::target_keyboard::{Chord, press_for_process};
+use crate::input::physical::target_world::LiveWorld;
 use crate::system::display::display_error::display_cause_error;
 use crate::system::display::session_capabilities::{DesktopTransport, SessionCapabilities};
 use crate::system::display::session_route::{Intent, Route};
+use crate::system::process::consent_surface::{
+    refuse_consent_surface, refuse_focused_consent_surface,
+};
 use crate::system::process::process_lookup::Lookup;
 use crate::system::window::window_ops::{require_complete_frames, windows_of_process};
 use crate::system::x11::stacking::types::StackingSource;
@@ -164,20 +168,6 @@ fn require_active(
     focus_verdict(keys.focused_window(pid, deadline), process, window)
 }
 
-fn window_not_active(window: &WindowInfo) -> AdapterError {
-    AdapterError::new(
-        ErrorCode::ActionFailed,
-        "The named window does not hold keyboard focus, so no key was sent",
-    )
-    .with_details(json!({
-        "check": "window_active",
-        "cause": "exact_window_focus_unconfirmed",
-        "window_id": window.id,
-        "physical_delivery_started": false,
-    }))
-    .with_disposition(DeliverySemantics::not_delivered())
-}
-
 fn window_identity_missing() -> AdapterError {
     AdapterError::stale_ref_because("The named window has no process identity, so no key was sent")
         .with_suggestion("Run 'list-windows' again and use the window's current id")
@@ -200,31 +190,61 @@ pub(super) fn after_delivery(
     Ok(result)
 }
 
-/// One chord for one process. `check` is the gate that runs before every
-/// burst and `settled` the process check after the last one.
-struct Press<'a, P> {
-    physical: &'a P,
-    process: &'a ProcessIdentity,
-    combo: &'a KeyCombo,
-    policy: InteractionPolicy,
-    deadline: Deadline,
+/// The window a press names and the X client that receives its keys.
+struct WindowTarget<'a> {
+    window: &'a WindowInfo,
+    receiver: Option<u32>,
+}
+
+struct Gates<'a> {
     check: &'a dyn Fn(&Route) -> Result<(), AdapterError>,
     settled: &'a dyn Fn() -> Result<(), AdapterError>,
 }
 
-fn press_in(request: Press<'_, impl PhysicalWorld>) -> Result<ActionResult, AdapterError> {
+/// One chord for one process, run through its gates.
+struct Press<'a> {
+    physical: &'a LiveWorld<'a>,
+    process: &'a ProcessIdentity,
+    window: Option<WindowTarget<'a>>,
+    combo: &'a KeyCombo,
+    policy: InteractionPolicy,
+    deadline: Deadline,
+    gates: Gates<'a>,
+}
+
+fn press_in(request: Press<'_>) -> Result<ActionResult, AdapterError> {
     let Press {
         physical,
         process,
+        window,
         combo,
         policy,
         deadline,
-        check,
-        settled,
+        gates,
     } = request;
-    let route = physical.route(Intent::Keyboard, deadline)?;
+    let Gates { check, settled } = gates;
+    let scope = window
+        .as_ref()
+        .map_or(Scope::App, |target| Scope::Window(target.window.clone()));
+    let decision = decide_route(
+        physical.route(Intent::Keyboard, deadline),
+        &Request {
+            gesture: Gesture::Keys,
+            scope,
+        },
+    );
+    let route = match decision {
+        Decision::X11 { display } => Route::X11(display),
+        Decision::MutterRemoteDesktop => Route::MutterRemoteDesktop,
+        Decision::Refused(error) => return Err(error),
+    };
+    physical.held_input_recordable(&route)?;
     let mut gate = || check(&route);
-    let result = press_for_process(physical, combo, policy, &mut gate, deadline)?;
+    let chord = Chord {
+        combo,
+        receiver: window.and_then(|target| target.receiver),
+    };
+    let result = press_for_process(physical, &chord, policy, &mut gate, deadline)?;
     after_delivery(settled(), process, result)
 }
 
@@ -251,18 +271,39 @@ pub(crate) fn press_key_for_app(
         .map_err(|error| error.with_disposition(DeliverySemantics::not_delivered()))?;
     let keys = KeyTxn { bus };
     let deadline = lease.deadline();
+    refuse_consent_surface(process.pid.get(), deadline)?;
+    let focus = caps.clone();
     press_in(Press {
         physical: &LiveWorld::with_caps(bus, lease, caps),
         process: &process,
+        window: None,
         combo,
         policy,
         deadline,
-        check: &|route| {
-            require_process(&process)?;
-            require_active(&keys, route, &process, None, deadline)
+        gates: Gates {
+            check: &|route| {
+                require_process(&process)?;
+                refuse_focused_consent_surface(&focus, deadline)?;
+                require_active(&keys, route, &process, None, deadline)
+            },
+            settled: &|| require_process(&process),
         },
-        settled: &|| require_process(&process),
     })
+}
+
+/// The one X client the window is, when the session is X11: the focus gate
+/// checks the keys go there. Another session has no client to name.
+fn window_client(
+    bus: &SharedBus,
+    caps: &std::sync::Arc<SessionCapabilities>,
+    window: &WindowInfo,
+    deadline: Deadline,
+) -> Result<Option<u32>, AdapterError> {
+    if !matches!(caps.desktop(), DesktopTransport::X11Native(_)) {
+        return Ok(None);
+    }
+    let (_, state) = crate::system::capture::window_xid::read_window(bus, caps, window, deadline)?;
+    crate::system::capture::window_xid::xid_or_error(state.correlation).map(Some)
 }
 
 pub(crate) fn press_key_for_window(
@@ -283,17 +324,24 @@ pub(crate) fn press_key_for_window(
     let keys = KeyTxn { bus };
     let deadline = lease.deadline();
     let process = ProcessIdentity::new(window.pid, instance);
+    refuse_consent_surface(window.pid.get(), deadline)?;
+    let receiver = window_client(bus, &caps, window, deadline)?;
+    let focus = caps.clone();
     press_in(Press {
         physical: &LiveWorld::with_caps(bus, lease, caps),
         process: &process,
+        window: Some(WindowTarget { window, receiver }),
         combo,
         policy,
         deadline,
-        check: &|route| {
-            require_process(&process)?;
-            require_active(&keys, route, &process, Some(window), deadline)
+        gates: Gates {
+            check: &|route| {
+                require_process(&process)?;
+                refuse_focused_consent_surface(&focus, deadline)?;
+                require_active(&keys, route, &process, Some(window), deadline)
+            },
+            settled: &|| require_process(&process),
         },
-        settled: &|| require_process(&process),
     })
 }
 
