@@ -2,17 +2,8 @@ use super::*;
 use crate::tree::Field;
 use crate::tree::live_read::live_project::live_state;
 use crate::tree::observe::node_evidence::evidence_for;
-use crate::tree::test_support::helpers::{read_of, words};
+use crate::tree::test_support::helpers::{read_of, rect, words};
 use crate::tree::vocabulary::role_numbers::PUSH_BUTTON;
-
-fn rect(x: i32, y: i32, width: i32, height: i32) -> Extents {
-    Extents {
-        x,
-        y,
-        width,
-        height,
-    }
-}
 
 #[test]
 fn menu_regression_gtk3_popup_visibility_uses_the_native_popup() {
@@ -34,8 +25,10 @@ fn menu_regression_gtk3_popup_visibility_uses_the_native_popup() {
         Some(PopupWindow {
             id: 7,
             bounds: rect(479, 185, 118, 54),
+            transient_for: None,
         }),
     );
+    assert_eq!(placement.popup_origin, Some((479, 185)));
     let evidence = evidence_for(&read, &read.node.element, "");
     assert_eq!(
         live_state(&read, &evidence, &placement)
@@ -44,6 +37,7 @@ fn menu_regression_gtk3_popup_visibility_uses_the_native_popup() {
         Some(false)
     );
     apply_popup(&mut placement, None);
+    assert_eq!(placement.popup_origin, None);
     assert_eq!(
         live_state(&read, &evidence, &placement)
             .expect("state")

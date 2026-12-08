@@ -7,6 +7,9 @@
 //! No pointer moves, no key or button event is synthesized and no window is
 //! raised.
 
+use std::sync::Arc;
+
+use crate::system::display::session_capabilities::SessionCapabilities;
 use agent_desktop_core::{
     Action, ActionRequest, ActionResult, AdapterError, Deadline, DeclaredEffect, Effect, ErrorCode,
     InteractionLease, InteractionPolicy, MouseEvent, OperationReport, OperationTarget, Point, Rect,
@@ -26,7 +29,9 @@ use crate::system::{REGISTRY_ROOT_PATH, SharedBus, owner_process_id, within};
 use crate::tree::capabilities::action_read::read_node_view;
 use crate::tree::element::ancestry;
 use crate::tree::hit_test::hit_descent::{BusNodes, NodeSource, descend, same};
-use crate::tree::placement::frame_geometry::{frame_scale, unscaled_point};
+use crate::tree::live_read::pointer_refusal::display_mapping;
+use crate::tree::placement::calibrate::window_point_scale;
+use crate::tree::placement::transform::{Quarter, Uncalibrated};
 use crate::tree::properties::toolkit_trust::{ToolkitKind, kind, read_toolkit};
 use crate::tree::surfaces::window_extents::read_window_extents_async;
 use crate::tree::{AtspiElement, Extents, ReadPurpose, atspi_element, read_node_for};
@@ -44,6 +49,7 @@ fn same_bus(hit: &str, window: &str) -> bool {
 
 fn locate_window(
     bus: &SharedBus,
+    caps: &Arc<SessionCapabilities>,
     connection: &Connection,
     window_id: &str,
     deadline: Deadline,
@@ -54,7 +60,7 @@ fn locate_window(
         Ok(owner_process_id(connection, &bus_name).await)
     })?
     .map_err(|_| gone())?;
-    let (windows, read) = windows_of_process(bus, pid, deadline)?;
+    let (windows, read) = windows_of_process(bus, caps, pid, deadline)?;
     let Some(info) = windows.into_iter().find(|window| window.id == window_id) else {
         require_complete_frames(read)?;
         return Err(gone());
@@ -111,12 +117,14 @@ fn is_pressable(
 
 fn press(
     bus: &SharedBus,
+    caps: &Arc<SessionCapabilities>,
     element: &AtspiElement,
     deadline: Deadline,
 ) -> Result<ActionResult, AdapterError> {
     let handle = element.clone().into_native_handle();
     let target = Target {
         bus,
+        caps,
         handle: &handle,
         element: atspi_element(&handle)?,
         deadline,
@@ -179,30 +187,34 @@ fn push_unique(targets: &mut Vec<AtspiElement>, node: AtspiElement) {
 /// Converts a window-relative point in the listed bounds' units into logical
 /// AT-SPI window coordinates. On scaled X11 windows, `listed` is in physical
 /// pixels while AT-SPI `frame` is in logical pixels, so the point is checked
-/// against `listed` and scaled down by the proven integer factor.
+/// against `listed` and scaled down by the quarter step the frame fits.
+#[cfg(test)]
 fn logical_point(
     frame: Extents,
     listed: Option<Rect>,
     point: &Point,
 ) -> Result<(i32, i32), AdapterError> {
-    let listed = listed.filter(|bounds| bounds.width > 0.0 && bounds.height > 0.0);
+    logical_point_in(frame, listed, (0, 0, 0, 0), None, point)
+}
+
+fn logical_point_in(
+    frame: Extents,
+    listed: Option<Rect>,
+    shadow: (i32, i32, i32, i32),
+    calibrated: Option<Quarter>,
+    point: &Point,
+) -> Result<(i32, i32), AdapterError> {
+    let listed = listed.filter(|b| b.width > 0.0 && b.height > 0.0);
     let size = listed.map_or((f64::from(frame.width), f64::from(frame.height)), |b| {
         (b.width, b.height)
     });
     let checked = local_in_frame(size, point)?;
-    let scale = listed.map_or(1, |bounds| {
-        frame_scale(
-            frame,
-            Extents {
-                x: bounds.x.round() as i32,
-                y: bounds.y.round() as i32,
-                width: bounds.width.round() as i32,
-                height: bounds.height.round() as i32,
-            },
-            (0, 0, 0, 0),
-        )
-    });
-    Ok(unscaled_point((checked.x as i32, checked.y as i32), scale))
+    let (scale, (ox, oy)) = match listed {
+        None => (Quarter::UNIT, (0, 0)),
+        Some(bounds) => window_point_scale(frame, bounds, shadow, calibrated)
+            .ok_or_else(|| display_mapping(Uncalibrated::RatioUnmatched))?,
+    };
+    Ok(scale.unscale_point((checked.x as i32 + ox, checked.y as i32 + oy)))
 }
 
 /// The nodes a click could show a foreground effect from: the landing node at
@@ -258,7 +270,7 @@ fn foreground_targets(
 }
 
 pub(crate) fn click_window(
-    bus: &SharedBus,
+    (bus, caps): (&SharedBus, &Arc<SessionCapabilities>),
     window_id: &str,
     event: &MouseEvent,
     policy: InteractionPolicy,
@@ -268,7 +280,7 @@ pub(crate) fn click_window(
     let deadline = lease.deadline();
     let session = bus.get(deadline)?;
     let connection = session.inner();
-    let (info, window) = locate_window(bus, connection, window_id, deadline)?;
+    let (info, window) = locate_window(bus, caps, connection, window_id, deadline)?;
     let frame = within(deadline, async {
         read_window_extents_async(connection, &window).await
     })?
@@ -278,7 +290,14 @@ pub(crate) fn click_window(
             "The window's frame could not be read",
         )
     })?;
-    let point = logical_point(frame, info.bounds, &event.point)?;
+    let (shadow, cal) =
+        crate::system::window::surface_share::read_surface_shared(bus, caps, &window, deadline)
+            .ok()
+            .flatten()
+            .map_or(((0, 0, 0, 0), None), |(_, s)| {
+                s.placement.shadow_and_scale()
+            });
+    let point = logical_point_in(frame, info.bounds, shadow, cal, &event.point)?;
     let mut nodes = BusNodes {
         connection,
         deadline,
@@ -341,11 +360,11 @@ pub(crate) fn click_window(
             policy,
             targets.iter().map(|target| {
                 let handle = target.clone().into_native_handle();
-                foreground_effect(bus, &handle, &request, deadline)
+                foreground_effect(bus, caps, &handle, &request, deadline)
             }),
         )?;
     }
-    let result = press(bus, &element, deadline)?;
+    let result = press(bus, caps, &element, deadline)?;
     Ok(OperationReport::new(
         result,
         OperationTarget::for_window(&info)?,

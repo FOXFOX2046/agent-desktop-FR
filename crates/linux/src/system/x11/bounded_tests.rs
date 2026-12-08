@@ -4,15 +4,7 @@ use std::time::{Duration, Instant};
 use agent_desktop_core::Deadline;
 
 use super::start;
-use crate::system::x11::{X11Source, X11State};
-
-struct Fixed(X11State);
-
-impl X11Source for Fixed {
-    fn read(&self) -> X11State {
-        self.0.clone()
-    }
-}
+use crate::system::x11::{ClientList, X11Read};
 
 fn deadline(ms: u64) -> Deadline {
     Deadline::after(ms).expect("deadline")
@@ -24,7 +16,7 @@ fn a_reader_that_never_answers_is_unavailable_within_the_deadline() {
     let started = Instant::now();
     let mut pending = start(move || {
         let _ = blocked.recv();
-        X11State::NoWindowManager
+        X11Read::<()>::NoManager
     });
     let worker = pending.worker.take().expect("worker");
     let answer = pending.finish(deadline(150));
@@ -36,8 +28,8 @@ fn a_reader_that_never_answers_is_unavailable_within_the_deadline() {
 
 #[test]
 fn a_reader_that_panics_is_unavailable_not_a_caller_failure() {
-    let answer =
-        start(|| -> X11State { panic!("the display server sent garbage") }).finish(deadline(2_000));
+    let answer = start(|| -> X11Read<ClientList> { panic!("the display server sent garbage") })
+        .finish(deadline(2_000));
     assert_eq!(answer, None);
 }
 
@@ -113,7 +105,7 @@ fn a_cancelled_reader_does_not_send_sigpipe_to_its_host() {
 fn work_done_before_the_wait_overlaps_the_read() {
     let (done, ready) = channel();
     let pending = start(move || {
-        let answer = Fixed(X11State::NoWindowManager).read();
+        let answer: X11Read<ClientList> = X11Read::NoManager;
         done.send(()).expect("ready");
         answer
     });
@@ -122,7 +114,7 @@ fn work_done_before_the_wait_overlaps_the_read() {
         .expect("read finished");
     let started = Instant::now();
     let answer = pending.finish(deadline(2_000));
-    assert_eq!(answer, Some(X11State::NoWindowManager));
+    assert_eq!(answer, Some(X11Read::NoManager));
     assert!(started.elapsed() < Duration::from_secs(2));
 }
 
@@ -240,6 +232,73 @@ fn blocked_resolvers_hold_capacity_after_timeout_and_recover_on_exit() {
     assert_eq!(answer, None);
     assert!(!ran.load(Ordering::SeqCst));
     assert_eq!(POOL.start(|| 42).finish(deadline(2_000)), Some(42));
+}
+
+#[test]
+fn saturated_readers_wait_for_capacity_and_all_finish() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static POOL: super::ReaderPool = super::ReaderPool::new(2);
+    let running = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let mut releases = Vec::new();
+    let mut first = Vec::new();
+    for index in 0..2usize {
+        let (release, blocked) = channel::<()>();
+        let (entered, started) = channel();
+        releases.push(release);
+        let running = running.clone();
+        let peak = peak.clone();
+        first.push(POOL.start(move || {
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            entered.send(()).expect("reader entered");
+            blocked.recv().expect("release the reader");
+            running.fetch_sub(1, Ordering::SeqCst);
+            index
+        }));
+        started
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader blocked");
+    }
+    let mut later = Vec::new();
+    for index in 2..4usize {
+        let running = running.clone();
+        let peak = peak.clone();
+        later.push(POOL.start(move || {
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            running.fetch_sub(1, Ordering::SeqCst);
+            index
+        }));
+    }
+    assert!(
+        later.iter().all(|pending| pending.worker.is_none()),
+        "a saturated pool must queue the read instead of spawning it"
+    );
+    assert_eq!(*POOL.active.lock().unwrap(), 2);
+    let waiting: Vec<_> = later
+        .into_iter()
+        .map(|pending| std::thread::spawn(move || pending.finish(deadline(3_000))))
+        .collect();
+    for release in releases {
+        release.send(()).expect("release");
+    }
+    let mut answers: Vec<_> = first
+        .into_iter()
+        .map(|pending| pending.finish(deadline(3_000)))
+        .chain(
+            waiting
+                .into_iter()
+                .map(|handle| handle.join().expect("waiter")),
+        )
+        .map(|answer| answer.expect("every queued read finishes"))
+        .collect();
+    answers.sort_unstable();
+    assert_eq!(answers, [0, 1, 2, 3]);
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
+    assert_eq!(*POOL.active.lock().unwrap(), 0);
 }
 
 fn reset() -> super::ConnectError {
