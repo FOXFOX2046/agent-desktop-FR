@@ -14,14 +14,16 @@ const TOKEN_PREFIX: &str = "atspi1:";
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-/// A decoded token: the bus instance and process it was taken under, and the
-/// object paths from the window frame (first) to the element (last).
+/// A decoded token: the bus instance and process it was taken under, the
+/// object paths from the window frame (first) to the element (last), and
+/// whether its fingerprint rested on the text a nameless node shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ElementToken {
     pub(crate) guid: String,
     pub(crate) pid: u32,
     pub(crate) bus: String,
     pub(crate) paths: Vec<String>,
+    pub(crate) content: bool,
 }
 
 impl ElementToken {
@@ -45,6 +47,7 @@ pub(crate) fn encode(
     guid: &str,
     element: &AtspiElement,
     evidence: &LocatorEvidence,
+    content: Option<&str>,
 ) -> Option<String> {
     let frame = element.frame()?;
     let chain = element.ancestry().chain();
@@ -56,7 +59,9 @@ pub(crate) fn encode(
     if !rooted || guid.is_empty() || pid == UNKNOWN_PID || pid == 0 {
         return None;
     }
-    let fingerprint = fingerprint(evidence)?;
+    let content = content.filter(|text| !text.trim().is_empty());
+    let content_mark = if content.is_some() { "|c" } else { "" };
+    let fingerprint = fingerprint(evidence, content)?;
     let links: Vec<&AtspiElement> = chain.iter().chain(std::iter::once(element)).collect();
     if links.iter().any(|link| link.bus_name() != frame.bus_name()) {
         return None;
@@ -65,7 +70,7 @@ pub(crate) fn encode(
     let prefix = common_prefix(&paths);
     let suffixes: Vec<&str> = paths.iter().map(|path| &path[prefix.len()..]).collect();
     Some(format!(
-        "{TOKEN_PREFIX}{guid}|{pid}|{}|{fingerprint:016x}|{prefix}|{}",
+        "{TOKEN_PREFIX}{guid}|{pid}|{}|{fingerprint:016x}|{prefix}|{}{content_mark}",
         frame.bus_name(),
         suffixes.join(",")
     ))
@@ -75,7 +80,11 @@ pub(crate) fn encode(
 /// platform's token or a menu identity, is `None`.
 pub(crate) fn decode(token: &str) -> Option<ElementToken> {
     let fields: Vec<&str> = token.strip_prefix(TOKEN_PREFIX)?.split('|').collect();
-    let [guid, pid, bus, fingerprint, prefix, suffixes] = fields.as_slice() else {
+    let (fields, content) = match fields.as_slice() {
+        [.., "c"] => (&fields[..fields.len() - 1], true),
+        _ => (&fields[..], false),
+    };
+    let [guid, pid, bus, fingerprint, prefix, suffixes] = fields else {
         return None;
     };
     if guid.is_empty() || bus.is_empty() || fingerprint.len() != 16 || suffixes.is_empty() {
@@ -89,6 +98,7 @@ pub(crate) fn decode(token: &str) -> Option<ElementToken> {
             .split(',')
             .map(|suffix| format!("{prefix}{suffix}"))
             .collect(),
+        content,
     })
 }
 
@@ -97,7 +107,7 @@ pub(crate) fn decode(token: &str) -> Option<ElementToken> {
 /// and neither is a name borrowed from a label when a native id is recorded.
 /// A grid position is where a cell sits, not which cell it is, so it never
 /// frees a borrowed name.
-fn fingerprint(evidence: &LocatorEvidence) -> Option<u64> {
+fn fingerprint(evidence: &LocatorEvidence, content: Option<&str>) -> Option<u64> {
     let role = evidence.role.known()?;
     let name = read(&evidence.name)?;
     let value = read(&evidence.value)?;
@@ -113,7 +123,8 @@ fn fingerprint(evidence: &LocatorEvidence) -> Option<u64> {
     let name = agent_desktop_core::refs::ref_identity::stable_name(role, name, value)
         .filter(|_| !(evidence.identifiers.name_is_borrowed() && names_the_element));
     let description = description.filter(|text| !text.trim().is_empty());
-    let fields = [Some(role.as_str()), name, description, native_id];
+    let content = content.filter(|text| !text.trim().is_empty());
+    let fields = [Some(role.as_str()), name, description, native_id, content];
     Some(fields.iter().fold(FNV_OFFSET, |hash, field| {
         let text = field.unwrap_or_default();
         let length = field.map_or(u64::MAX, |text| text.len() as u64);
