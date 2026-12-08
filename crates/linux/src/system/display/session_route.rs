@@ -29,7 +29,9 @@ pub(crate) enum Route {
     MutterRemoteDesktop,
     VirtualDevices,
     PortalScreenshot,
+    WlScreenCopy,
     WlClipboardTool,
+    WlDataControl,
     Unknown,
     Unavailable(Refusal),
 }
@@ -54,6 +56,34 @@ fn through(fact: ServiceFact, route: Route) -> Route {
     }
 }
 
+fn capture_route_from(facts: &Facts) -> Route {
+    if facts.portal_screenshot == ServiceFact::Present {
+        Route::PortalScreenshot
+    } else if facts.native_capture == ServiceFact::Present {
+        Route::WlScreenCopy
+    } else if facts.portal_screenshot == ServiceFact::Unread
+        || facts.native_capture == ServiceFact::Unread
+    {
+        Route::Unknown
+    } else {
+        Route::Unavailable(Refusal::ServiceAbsent)
+    }
+}
+
+fn clipboard_route_from(facts: &Facts) -> Route {
+    if facts.wl_clipboard_tools == ServiceFact::Present {
+        Route::WlClipboardTool
+    } else if facts.native_clipboard == ServiceFact::Present {
+        Route::WlDataControl
+    } else if facts.wl_clipboard_tools == ServiceFact::Unread
+        || facts.native_clipboard == ServiceFact::Unread
+    {
+        Route::Unknown
+    } else {
+        Route::Unavailable(Refusal::ServiceAbsent)
+    }
+}
+
 fn on_wayland(facts: &Facts, intent: Intent) -> Route {
     match intent {
         Intent::ShellPointer => through(facts.remote_desktop, Route::MutterRemoteDesktop),
@@ -61,8 +91,8 @@ fn on_wayland(facts: &Facts, intent: Intent) -> Route {
             ServiceFact::Absent => through(facts.virtual_keyboard, Route::VirtualDevices),
             fact => through(fact, Route::MutterRemoteDesktop),
         },
-        Intent::Capture => through(facts.portal_screenshot, Route::PortalScreenshot),
-        Intent::Clipboard => through(facts.wl_clipboard_tools, Route::WlClipboardTool),
+        Intent::Capture => capture_route_from(facts),
+        Intent::Clipboard => clipboard_route_from(facts),
         Intent::Pointer => match facts.virtual_pointer {
             ServiceFact::Present => Route::VirtualDevices,
             _ => Route::Unavailable(Refusal::WaylandSession),
@@ -85,17 +115,33 @@ pub(crate) fn refused_before_delivery(mut error: AdapterError) -> AdapterError {
     error.with_disposition(DeliverySemantics::not_delivered())
 }
 
-fn refusal_error(refusal: Refusal) -> AdapterError {
+fn refusal_error(intent: Intent, refusal: Refusal) -> AdapterError {
     refused_before_delivery(match refusal {
         Refusal::NoDisplay(cause) => display_cause_error(&cause),
         Refusal::WaylandSession => crate::system::focus::focus_cause::refusal(
             crate::system::focus::focus_cause::Cause::WaylandSession,
         ),
-        Refusal::ServiceAbsent => crate::input::wayland::desktop_error::unsupported_backend(
+        Refusal::ServiceAbsent => service_absent_error(intent),
+    })
+}
+
+fn service_absent_error(intent: Intent) -> AdapterError {
+    match intent {
+        Intent::Capture => AdapterError::new(
+            agent_desktop_core::ErrorCode::PlatformNotSupported,
+            "No Wayland screenshot portal or compositor screen-copy protocol is available in this session",
+        )
+        .with_details(serde_json::json!({ "backend": "wayland_screen_copy" })),
+        Intent::Clipboard => AdapterError::new(
+            agent_desktop_core::ErrorCode::PlatformNotSupported,
+            "No Wayland clipboard tool or compositor data-control protocol is available in this session",
+        )
+        .with_details(serde_json::json!({ "backend": "wayland_clipboard" })),
+        _ => crate::input::wayland::desktop_error::unsupported_backend(
             "org.gnome.Mutter.RemoteDesktop has no owner on the session bus",
         )
         .with_details(serde_json::json!({ "backend": "org.gnome.Mutter.RemoteDesktop" })),
-    })
+    }
 }
 
 fn unread_error() -> AdapterError {
@@ -117,7 +163,7 @@ pub(crate) fn input_route_with(
         Route::Unavailable(Refusal::WaylandSession) if intent == Intent::Pointer => {
             Ok(Route::Unavailable(Refusal::WaylandSession))
         }
-        Route::Unavailable(refusal) => Err(refusal_error(refusal)),
+        Route::Unavailable(refusal) => Err(refusal_error(intent, refusal)),
         Route::Unknown => Err(unread_error()),
         route => Ok(route),
     }
@@ -161,10 +207,25 @@ pub(crate) fn input_route(
     input_route_with(caps, &input_facts(caps, intent, deadline), intent)
 }
 
-/// The route for a capture. A Wayland session routes to the portal without a
-/// service read, because the portal call itself reports a missing service.
-pub(crate) fn capture_route(caps: &SessionCapabilities) -> Result<Route, AdapterError> {
-    capture_route_with(caps, &Facts::UNREAD)
+/// The route for a capture, from the portal and native copy facts the
+/// session reports.
+pub(crate) fn capture_route(
+    caps: &SessionCapabilities,
+    deadline: Deadline,
+) -> Result<Route, AdapterError> {
+    capture_route_with(caps, &capture_facts(caps, deadline))
+}
+
+/// The capture facts a Wayland session reads: a portal that can capture, and
+/// the compositor's own copy protocol. Every other session reads none.
+pub(crate) fn capture_facts(caps: &SessionCapabilities, deadline: Deadline) -> Facts {
+    match caps.desktop() {
+        DesktopTransport::Wayland(_) => caps.facts_of(
+            &[Service::PortalScreenshot, Service::NativeCapture],
+            deadline,
+        ),
+        _ => Facts::UNREAD,
+    }
 }
 
 /// The capture route from facts already read: a portal known to be absent is
@@ -175,7 +236,7 @@ pub(crate) fn capture_route_with(
 ) -> Result<Route, AdapterError> {
     match route_for(caps, facts, Intent::Capture) {
         Route::Unknown => Ok(Route::PortalScreenshot),
-        Route::Unavailable(refusal) => Err(refusal_error(refusal)),
+        Route::Unavailable(refusal) => Err(refusal_error(Intent::Capture, refusal)),
         route => Ok(route),
     }
 }
