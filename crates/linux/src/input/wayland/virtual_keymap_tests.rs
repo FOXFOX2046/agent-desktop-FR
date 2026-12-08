@@ -101,5 +101,90 @@ fn modifier_keysyms_are_modifier_state_and_never_keys() {
 
 #[test]
 fn the_embedded_map_keeps_every_keycode_inside_one_byte() {
-    assert!(keymap_keys().iter().all(|key| key.code <= 255));
+    assert!(embedded().keys.iter().all(|key| key.code <= 255));
+}
+
+#[test]
+fn multiline_xkbcommon_key_blocks_detect_multi_group_and_parse_group1() {
+    let multi = r#"
+xkb_keymap {
+xkb_keycodes "evdev" {
+    <AD01> = 24;
+};
+xkb_symbols "pc+us+ru:2" {
+    key <AD01> {
+        type[group1]= "ALPHABETIC",
+        type[group2]= "ALPHABETIC",
+        symbols[Group1]= [ 0x71, 0x51 ],
+        symbols[Group2]= [ Cyrillic_shorti, Cyrillic_SHORTI ]
+    };
+};
+};
+"#;
+    let parsed = KeyTable::parse(multi);
+    assert!(!parsed.single_group());
+    assert_eq!(parsed.stroke_for_keysym(0x71).map(|s| s.code), Some(16));
+
+    let single = r#"
+xkb_keymap {
+xkb_keycodes "evdev" {
+    <AD01> = 24;
+};
+xkb_symbols "pc+us" {
+    key <AD01> {
+        type[group1]= "ALPHABETIC",
+        symbols[Group1]= [ 0x71, 0x51 ]
+    };
+};
+};
+"#;
+    let parsed_single = KeyTable::parse(single);
+    assert!(parsed_single.single_group());
+    assert_eq!(
+        parsed_single.stroke_for_keysym(0x71).map(|s| s.code),
+        Some(16)
+    );
+}
+
+#[test]
+fn single_layout_key_with_explicit_actions_stays_single_group() {
+    let keymap = r#"
+xkb_keymap {
+xkb_keycodes "evdev" {
+    <CAPS> = 66;
+    <AD01> = 24;
+};
+xkb_symbols "pc+us+ctrl(nocaps)" {
+    key <CAPS> {
+        symbols[Group1]= [ Control_L ],
+        actions[Group1]= [ SetMods(modifiers=Control) ]
+    };
+    key <AD01> { [ q, Q ] };
+};
+};
+"#;
+    let parsed = KeyTable::parse(keymap);
+    assert!(parsed.single_group());
+    assert_eq!(parsed.stroke_for_keysym(0x71).map(|s| s.code), Some(16));
+}
+
+#[test]
+fn level_two_altgr_keysym_and_sub_offset_keycode_are_handled_safely() {
+    let map = r#"xkb_keymap {
+xkb_keycodes {
+    <BAD> = 4;
+    <AD01> = 24;
+};
+xkb_symbols {
+    key <BAD>  { [ 0x61 ] };
+    key <AD01> { [ 0x71, 0x51, 0x40 ] };
+};
+};"#;
+    let table = KeyTable::parse(map);
+    assert_eq!(table.stroke_for_keysym(0x61), None);
+    let at = table
+        .stroke_for_keysym(0x40)
+        .expect("level-2 @ maps to AltGr");
+    assert_eq!(at.code, 16);
+    assert_eq!(at.modifiers, ModifierMask::ALTGR);
 }

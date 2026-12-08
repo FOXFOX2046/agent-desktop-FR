@@ -310,9 +310,10 @@ fn routed(
                 .map(Target::DataControl)
                 .ok_or_else(super::wayland::tools_missing)
         }
-        Route::Unavailable(Refusal::WaylandSession)
+        Route::Unavailable(Refusal::WaylandSession | Refusal::NoGrant)
         | Route::MutterRemoteDesktop
         | Route::VirtualDevices
+        | Route::PortalEis
         | Route::PortalScreenshot
         | Route::WlScreenCopy => Err(AdapterError::internal(
             "The clipboard was routed to a service it does not use",

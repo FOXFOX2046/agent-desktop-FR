@@ -304,6 +304,12 @@ impl SessionCapabilities {
     pub(crate) fn forget_x11_answer(&self) {
         self.x11_answer.store(false, Ordering::Release);
     }
+    /// Forwards `WAYLAND_DISPLAY` onto a spawned helper command when present.
+    pub(crate) fn inherit_wayland(command: &mut std::process::Command) {
+        if let Some(value) = std::env::var_os("WAYLAND_DISPLAY") {
+            command.env("WAYLAND_DISPLAY", value);
+        }
+    }
 
     /// The facts of the wanted services only, each read once it is settled.
     pub(crate) fn facts_of(&self, wanted: &[Service], deadline: Deadline) -> Facts {

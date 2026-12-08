@@ -63,6 +63,7 @@ pub(crate) struct Request {
 pub(crate) enum Decision {
     X11 { display: String },
     MutterRemoteDesktop,
+    PortalEis,
     VirtualDevices,
     Refused(AdapterError),
 }
@@ -119,11 +120,14 @@ pub(crate) fn decide_route(route: Result<Route, AdapterError>, request: &Request
     match (route, &request.gesture, &request.scope) {
         (_, Gesture::Standalone(what), _) => Decision::Refused(reject_standalone(what)),
         (Route::X11(display), _, _) => Decision::X11 { display },
-        (Route::MutterRemoteDesktop | Route::VirtualDevices, _, Scope::Window(window)) => {
-            Decision::Refused(window_not_active(window))
-        }
+        (
+            Route::MutterRemoteDesktop | Route::VirtualDevices | Route::PortalEis,
+            _,
+            Scope::Window(window),
+        ) => Decision::Refused(window_not_active(window)),
         (Route::MutterRemoteDesktop, _, _) => Decision::MutterRemoteDesktop,
         (Route::VirtualDevices, _, _) => Decision::VirtualDevices,
+        (Route::PortalEis, _, _) => Decision::PortalEis,
         (Route::Unavailable(Refusal::WaylandSession), Gesture::Pointer(what), _) => {
             Decision::Refused(edge_send::pointer_refusal(what))
         }
@@ -177,7 +181,7 @@ pub(crate) fn send_plans(
     };
     let delivery = match decided(caps, &request, lease.deadline())? {
         Decision::X11 { display } => session::run(&display, plans, gate, lease),
-        Decision::MutterRemoteDesktop | Decision::VirtualDevices => {
+        Decision::MutterRemoteDesktop | Decision::VirtualDevices | Decision::PortalEis => {
             Err(edge_send::pointer_refusal("pointer_and_chord_input"))
         }
         Decision::Refused(error) => Err(error),
@@ -202,6 +206,9 @@ pub(crate) fn send_keysyms(
         Decision::VirtualDevices => {
             edge_send::send_chunks_via(SinkKind::VirtualDevices, chunks, gate, deadline)
         }
+        Decision::PortalEis => {
+            edge_send::send_chunks_via(SinkKind::PortalEis, chunks, gate, deadline)
+        }
         Decision::Refused(error) => Err(error),
     }
 }
@@ -221,10 +228,10 @@ pub(crate) fn mouse_event(
         scope: Scope::Seat,
     };
     if matches!(request.gesture, Gesture::Pointer(_))
-        && pointer_virtual::selected(caps, lease.deadline())
+        && let Some(kind) = pointer_virtual::selected(caps, lease.deadline())
     {
         refuse_consent_surface_at(caps, &[&event.point], lease.deadline())?;
-        return pointer_virtual::mouse_event(caps, event, lease);
+        return pointer_virtual::mouse_event(caps, kind, event, lease);
     }
     let decision = decided(caps, &request, lease.deadline())?;
     if let Decision::Refused(error) = decision {
@@ -245,7 +252,7 @@ pub(crate) fn mouse_event(
                 &delivery,
             ))
         }
-        Decision::MutterRemoteDesktop | Decision::VirtualDevices => {
+        Decision::MutterRemoteDesktop | Decision::VirtualDevices | Decision::PortalEis => {
             Err(edge_send::pointer_refusal("mouse_event"))
         }
         Decision::Refused(error) => Err(error),
@@ -262,9 +269,9 @@ pub(crate) fn drag(
         gesture: Gesture::Pointer("drag"),
         scope: Scope::Seat,
     };
-    if pointer_virtual::selected(caps, deadline) {
+    if let Some(kind) = pointer_virtual::selected(caps, deadline) {
         refuse_consent_surface_at(caps, &[&params.from, &params.to], deadline)?;
-        return pointer_virtual::drag(caps, params, lease);
+        return pointer_virtual::drag(caps, kind, params, lease);
     }
     let decision = decided(caps, &request, deadline)?;
     if let Decision::Refused(error) = decision {
@@ -285,7 +292,7 @@ pub(crate) fn drag(
                 &delivery,
             ))
         }
-        Decision::MutterRemoteDesktop | Decision::VirtualDevices => {
+        Decision::MutterRemoteDesktop | Decision::VirtualDevices | Decision::PortalEis => {
             Err(edge_send::pointer_refusal("drag"))
         }
         Decision::Refused(error) => Err(error),

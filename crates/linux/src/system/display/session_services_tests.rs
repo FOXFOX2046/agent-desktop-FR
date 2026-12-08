@@ -41,7 +41,13 @@ fn an_absent_service_is_asked_again_so_a_later_start_is_seen() {
     let later = memo.read_of(&Service::ALL, &|_| ServiceFact::Present);
     assert_eq!(later, Facts::filled(ServiceFact::Present));
     let kept = memo.read_of(&Service::ALL, &|_| ServiceFact::Absent);
-    assert_eq!(kept, Facts::filled(ServiceFact::Present));
+    assert_eq!(
+        kept,
+        Facts {
+            portal_grant: ServiceFact::Absent,
+            ..Facts::filled(ServiceFact::Present)
+        }
+    );
 }
 
 fn tool_dir(_name: &str, tools: &[&str]) -> std::path::PathBuf {

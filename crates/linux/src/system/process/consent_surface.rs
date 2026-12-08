@@ -210,6 +210,17 @@ fn refuse_if_portal_active(deadline: Deadline) -> Result<(), AdapterError> {
 /// (or when the bus/service fails to answer). Resident idle backends and
 /// `PermissionStore` do not block delivery.
 fn refuse_if_portal_request_active(deadline: Deadline) -> Result<(), AdapterError> {
+    if crate::system::permissions::grant_token::token_dir()
+        .as_deref()
+        .is_some_and(|dir| {
+            crate::system::permissions::consent_record::pending_alive(
+                dir,
+                crate::system::permissions::consent_record::now_ms(),
+            )
+        })
+    {
+        return Err(unproven_refusal(PORTAL_FRONTEND));
+    }
     let connection = SessionBus::get(deadline).map_err(unread)?;
     let active = within(deadline, async {
         active_portal_request(&connection).await.map_err(unread)
